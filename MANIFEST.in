@@ -1,0 +1,3 @@
+recursive-include pretix_meta_conversions/templates *
+recursive-include pretix_meta_conversions/static *
+recursive-include pretix_meta_conversions/locale *

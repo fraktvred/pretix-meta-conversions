@@ -1,0 +1,84 @@
+{% extends "pretixcontrol/event/settings_base.html" %}
+{% load i18n %}
+{% load bootstrap3 %}
+{% block inside %}
+    <h1>{% trans "Meta Conversions API" %}</h1>
+    <p>
+        {% blocktrans trimmed %}
+            Report purchases in this event's ticket shop to Meta (Facebook) directly from
+            your server. Because the event is sent server-to-server, ad blockers and
+            browser tracking prevention do not suppress it — but it is only sent for
+            visitors who granted marketing consent in the cookie banner.
+        {% endblocktrans %}
+    </p>
+
+    {% if not cookie_consent_enabled %}
+        <div class="alert alert-warning">
+            {% blocktrans trimmed %}
+                Cookie consent is not enabled for this event. This plugin fails closed:
+                without a consent banner there is no way for a visitor to grant marketing
+                consent, so <strong>no conversion will ever be reported</strong>. Enable
+                cookie consent under the event's general settings.
+            {% endblocktrans %}
+        </div>
+    {% endif %}
+
+    <div class="alert alert-info">
+        <p>
+            {% blocktrans trimmed %}
+                <strong>Data protection.</strong> The Conversions API transmits the
+                visitor's IP address and hashed contact details to Meta. Hashing is not
+                anonymisation — Meta matches those hashes against its own user base, which
+                is the entire point. You and Meta are joint controllers, and the data is
+                transferred to the USA. Obtain valid opt-in consent, accept Meta's
+                controller addendum, disclose the processing and the transfer in your
+                privacy policy, and assess whether a data protection impact assessment is
+                required. See the plugin README for details.
+            {% endblocktrans %}
+        </p>
+        <p class="mb-0">
+            {% blocktrans trimmed %}
+                To report a purchase, the visitor's IP address, browser user agent and Meta
+                browser and click identifiers are stored on the order — they exist only in
+                the visitor's request and cannot be recovered later. They are
+                <strong>deleted automatically</strong> once the conversion has been
+                reported, and after seven days at the latest, since Meta rejects events
+                older than that. Only a marker that consent was given remains. Anything
+                still in flight can be removed at any time through
+                <strong>Data shredders</strong> in the event settings.
+            {% endblocktrans %}
+        </p>
+    </div>
+
+    <form action="" method="post" class="form-horizontal">
+        {% csrf_token %}
+        {% bootstrap_form_errors form %}
+
+        <fieldset>
+            <legend>{% trans "Connection" %}</legend>
+            {% bootstrap_field form.meta_conversions_enabled layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_dataset_id layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_access_token layout="horizontal" %}
+        </fieldset>
+
+        <fieldset>
+            <legend>{% trans "What is reported" %}</legend>
+            {% bootstrap_field form.meta_conversions_trigger layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_match_email layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_match_extended layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_send_contents layout="horizontal" %}
+        </fieldset>
+
+        <fieldset>
+            <legend>{% trans "Advanced" %}</legend>
+            {% bootstrap_field form.meta_conversions_test_event_code layout="horizontal" %}
+            {% bootstrap_field form.meta_conversions_api_version layout="horizontal" %}
+        </fieldset>
+
+        <div class="form-group submit-group">
+            <button type="submit" class="btn btn-primary btn-save">
+                {% trans "Save" %}
+            </button>
+        </div>
+    </form>
+{% endblock %}
