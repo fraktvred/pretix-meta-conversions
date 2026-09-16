@@ -213,6 +213,76 @@ Then, for an event:
 A Celery worker must be running — delivery is asynchronous so a slow or failing Meta
 response never blocks checkout.
 
+## Debugging
+
+The plugin fails closed at several points, and a conversion that is never reported looks
+exactly like one that was never meant to be. Every one of those decisions is logged with a
+reason, at `DEBUG` level, under the `pretix_meta_conversions` logger — turn it up wherever
+your installation configures Django logging:
+
+```python
+LOGGING['loggers']['pretix_meta_conversions'] = {
+    'handlers': ['console'],   # whatever handlers your installation uses
+    'level': 'DEBUG',
+    'propagate': False,
+}
+```
+
+The lines are split across two processes, which is worth knowing before you go looking in
+the wrong log:
+
+| Log line | Process |
+|---|---|
+| consent fields rendered into the checkout form | web |
+| what was captured on the new order, and why nothing was | web |
+| order placed/paid, event queued or not and why | web |
+| every reason the delivery task decided not to send | Celery worker |
+| the outgoing event summary, the request, and Meta's verbatim answer | Celery worker |
+| identifiers forgotten, and the periodic sweep | Celery worker |
+
+Not everything waits for `DEBUG`. Anything that means a conversion is being lost for a
+reason an operator has to act on is logged at `ERROR`, whether or not debug logging is on:
+
+| `ERROR` | |
+|---|---|
+| The consent field arrived holding something other than `1` or empty | the consent bridge is broken; every conversion is being dropped |
+| Consent was granted but the request yielded no client IP or user agent | usually a proxy that does not pass the client address on; the order can never be reported |
+| The plugin is enabled but its dataset ID or access token is missing | nothing can be sent for this event |
+| The shop URL could not be built | logged with the traceback; the event is still sent, without `event_source_url` |
+| Meta rejected the event | its verbatim complaint, e.g. an invalid token |
+| Meta answered `200` with an error body | counted as delivered everywhere else, so this is the only line that mentions it |
+| Delivery gave up after the last retry | the conversion is lost for good |
+
+Transient failures that will be retried are `WARNING`, with the attempt count. Successful
+deliveries are `INFO`, with the `event_id`, `events_received` and `fbtrace_id`, so they can
+be reconciled against Meta Events Manager without turning `DEBUG` on. Everything else —
+every routine decision not to send — is `DEBUG`. Malformed Meta identifiers stay at `DEBUG`
+too: they are unvalidated browser input, and a crafted request must not be able to fill the
+log. All of it deliberately logs *which* identifiers were present, never their values —
+the IP address, user agent and hashed contact details stay out of the log file. Meta's response body is logged in full; it carries no personal data and is the only
+place that says why an event was rejected.
+
+For the browser half — did consent actually reach the hidden fields? — append
+`?meta_conversions_debug=1` to any shop URL. `consent.js` then narrates itself in the
+browser console, and remembers the flag for the rest of the tab, so the interesting part
+(the confirmation step, several pages later) is covered too. `?meta_conversions_debug=0`
+turns it off again.
+
+```
+[meta-conversions] loaded, config: {consent_identifier: "meta_conversions"}
+[meta-conversions] remembered click ID from fbclid: fb.1.1771500000000.AbC…
+[meta-conversions] consent for meta_conversions is granted | fields on this page: yes | fbc: fb.1.…
+[meta-conversions] checkout form submitted, refreshing the hidden fields
+```
+
+Two things in the browser do not wait for that flag either, because they mean the consent
+bridge is broken for every visitor: a config element that cannot be parsed, and a checkout
+form that carries one hidden field but not the other. Both go to `console.error`.
+
+Beyond the logs, each order's own log in the pretix backend records the `sent` and
+`failed` events, and a **test event code** routes deliveries to Events Manager → Test
+Events, where Meta shows you what it actually received.
+
 ## Development
 
 ```bash

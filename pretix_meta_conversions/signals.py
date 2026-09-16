@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from datetime import timedelta
 
@@ -26,6 +27,8 @@ from pretix.presale.signals import (
 from .capi import MAX_EVENT_AGE, META_INFO_KEY
 from .tasks import send_conversion_event
 
+logger = logging.getLogger(__name__)
+
 # Identifier of this plugin's entry in pretix's cookie-consent framework. Also
 # the key consent.js looks for in `window.pretix.cookie_consent`.
 CONSENT_IDENTIFIER = 'meta_conversions'
@@ -38,6 +41,11 @@ FBC_FIELD = 'pretix_meta_conversions_fbc'
 FBC_RE = re.compile(r'^fb\.\d\.\d{1,20}\.[A-Za-z0-9_.\-]{1,400}$')
 
 PURCHASE = 'Purchase'
+
+
+def _slug(event):
+    """An identifier for `event` that is safe to put in a log line."""
+    return getattr(event, 'slug', None) or repr(event)
 
 
 def _cfg(event):
@@ -92,7 +100,8 @@ def inject_head(sender, request=None, **kwargs):
 
     This is the only thing this plugin puts in the browser: no third-party
     script, no third-party request, no cookie and no storage of its own beyond
-    a single sessionStorage entry for the ad click ID.
+    a sessionStorage entry for the ad click ID — plus, while an operator has
+    switched on debug logging with `?meta_conversions_debug=1`, one for that.
     """
     event = _event_from(request, sender)
     if not _cfg(event) or request is None:
@@ -119,7 +128,15 @@ def inject_confirm_fields(sender, request, **kwargs):
     form, so consent.js only has to fill the fields in.
     """
     if not _cfg(sender):
+        logger.debug(
+            'meta-conversions: consent fields not rendered into the checkout form, '
+            'the plugin is not enabled and configured for %s', _slug(sender),
+        )
         return ''
+    logger.debug(
+        'meta-conversions: rendering consent fields into the checkout form of %s',
+        _slug(sender),
+    )
     return mark_safe(
         f'<input type="hidden" name="{CONSENT_FIELD}" value="" '
         'id="pretix-meta-conversions-consent">'
@@ -130,14 +147,26 @@ def inject_confirm_fields(sender, request, **kwargs):
 
 # --- Capture at checkout -----------------------------------------------------
 
-def _valid_meta_id(value):
+def _valid_meta_id(value, source='value'):
     """Meta's `fb.<subdomain>.<created ms>.<id>` identifiers, or None.
 
     These now arrive from the browser as form input, so they are validated
-    before they are stored on the order and forwarded to Meta.
+    before they are stored on the order and forwarded to Meta. A rejection is
+    logged — silently dropping an identifier that was there looks exactly like
+    one that never arrived.
     """
     value = (value or '').strip()
-    return value if FBC_RE.match(value) else None
+    if not value:
+        return None
+    if not FBC_RE.match(value):
+        # Unvalidated browser input: only its shape is logged, and only at debug
+        # level, so a crafted request cannot fill the log with anything.
+        logger.debug(
+            'meta-conversions: discarding malformed %s (%d characters)',
+            source, len(value),
+        )
+        return None
+    return value
 
 
 @receiver(order_meta_from_request, dispatch_uid='pretix_meta_conversions_capture')
@@ -158,8 +187,28 @@ def capture_browser_context(sender, request, **kwargs):
     """
     s = _cfg(sender)
     if not s:
+        logger.debug(
+            'meta-conversions: capturing nothing, the plugin is not enabled and '
+            'configured for %s', _slug(sender),
+        )
         return {}
-    if request.POST.get(CONSENT_FIELD) != '1':
+    consent = request.POST.get(CONSENT_FIELD)
+    if consent != '1':
+        if consent not in (None, ''):
+            # Only consent.js writes this field, and it writes "1" or nothing.
+            # Anything else means the consent bridge is broken, and every
+            # conversion is being dropped because of it.
+            logger.error(
+                'meta-conversions: capturing nothing for a new order of %s, the consent '
+                'field %s holds an unexpected value (%d characters)',
+                _slug(sender), CONSENT_FIELD, len(consent),
+            )
+        else:
+            logger.debug(
+                'meta-conversions: capturing nothing for a new order of %s, %s=%r '
+                '(field present in the POST: %s)',
+                _slug(sender), CONSENT_FIELD, consent, CONSENT_FIELD in request.POST,
+            )
         return {}
 
     ctx = {
@@ -171,15 +220,36 @@ def capture_browser_context(sender, request, **kwargs):
         'ip': get_client_ip(request),
         'ua': request.headers.get('User-Agent'),
         # Set by the Meta pixel if one runs in the shop; absent otherwise.
-        'fbp': _valid_meta_id(request.COOKIES.get('_fbp')),
+        'fbp': _valid_meta_id(request.COOKIES.get('_fbp'), '_fbp cookie'),
         # The link between an ad click and this order: the pixel's click cookie,
         # else the one consent.js derived from an `fbclid` after consent.
         'fbc': (
-            _valid_meta_id(request.COOKIES.get('_fbc'))
-            or _valid_meta_id(request.POST.get(FBC_FIELD))
+            _valid_meta_id(request.COOKIES.get('_fbc'), '_fbc cookie')
+            or _valid_meta_id(request.POST.get(FBC_FIELD), f'{FBC_FIELD} form field')
         ),
     }
-    return {META_INFO_KEY: {k: v for k, v in ctx.items() if v}}
+    captured = {k: v for k, v in ctx.items() if v}
+    if not (captured.get('ip') and captured.get('ua')):
+        # Meta requires both for a website event, so the delivery task will
+        # refuse to send this order — days later, in another process, where the
+        # cause is no longer visible. Usually a proxy setup that does not pass
+        # the client address on (see pretix's trusted-proxy settings).
+        logger.error(
+            'meta-conversions: consent was granted for a new order of %s, but the '
+            'request yielded no %s — this conversion can never be reported',
+            _slug(sender),
+            ' and no '.join(
+                n for n, k in (('client IP address', 'ip'), ('user agent', 'ua'))
+                if not captured.get(k)
+            ),
+        )
+    # The values are the visitor's personal data and stay out of the log; which
+    # of them arrived is what debugging a thin payload needs to know.
+    logger.debug(
+        'meta-conversions: captured [%s] for a new order of %s',
+        ','.join(sorted(captured)), _slug(sender),
+    )
+    return {META_INFO_KEY: captured}
 
 
 # --- Conversion triggers -----------------------------------------------------
@@ -187,9 +257,21 @@ def capture_browser_context(sender, request, **kwargs):
 def _trigger(order, expected):
     s = _cfg(order.event)
     if not s:
+        logger.debug(
+            'meta-conversions: order %s %s, but the plugin is not enabled and '
+            'configured for %s', order.code, expected, _slug(order.event),
+        )
         return
-    if (s.get('meta_conversions_trigger') or 'paid') != expected:
+    configured = s.get('meta_conversions_trigger') or 'paid'
+    if configured != expected:
+        logger.debug(
+            'meta-conversions: order %s %s, but the trigger is set to %r',
+            order.code, expected, configured,
+        )
         return
+    logger.debug(
+        'meta-conversions: order %s %s, queueing a %s event', order.code, expected, PURCHASE,
+    )
     send_conversion_event.apply_async(args=[order.event.pk, order.code, PURCHASE])
 
 
@@ -233,13 +315,22 @@ def forget_stale_context(sender, **kwargs):
     """
     from .tasks import forget_browser_context
 
-    stale = Order.objects.filter(
+    stale = list(Order.objects.filter(
         datetime__lt=now() - FORGET_AFTER,
         meta_info__contains=f'"{META_INFO_KEY}"',
-    ).order_by('datetime')[:FORGET_BATCH_SIZE]
+    ).order_by('datetime')[:FORGET_BATCH_SIZE])
 
-    for order in stale:
-        forget_browser_context(order)
+    forgotten = sum(1 for order in stale if forget_browser_context(order))
+    if forgotten:
+        logger.info(
+            'meta-conversions: stale-context sweep forgot the identifiers of %d order(s) '
+            'out of %d candidate(s)', forgotten, len(stale),
+        )
+    else:
+        logger.debug(
+            'meta-conversions: stale-context sweep found nothing to forget '
+            '(%d candidate(s))', len(stale),
+        )
 
 
 # --- Control panel nav -------------------------------------------------------
