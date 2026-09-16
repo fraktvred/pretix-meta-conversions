@@ -3,6 +3,9 @@
 These catch the wiring mistakes that direct function calls cannot: a mistyped
 URL name, a signal that is never dispatched, a template that does not render.
 """
+import json
+import re
+
 import pytest
 from django.test import Client
 
@@ -17,6 +20,27 @@ def test_shop_page_carries_the_consent_reader(configured_event):
 
     assert 'pretix-meta-conversions-config' in html
     assert 'consent.js' in html
+
+
+@pytest.mark.django_db
+def test_config_script_content_is_parseable_json(configured_event):
+    """The config block has to survive the browser's HTML parser.
+
+    `<script>` is a raw-text element: character references inside it are *not*
+    decoded, so HTML-escaping the JSON leaves a literal `&quot;` in
+    `textContent` and `JSON.parse` throws. consent.js gives up at its first
+    line when that happens and never fills the hidden fields — the shop keeps
+    working and every conversion is silently dropped, which is exactly the kind
+    of failure asserting on the element id alone cannot see.
+    """
+    html = Client().get(SHOP_URL).content.decode()
+
+    block = re.search(
+        r'<script[^>]*id="pretix-meta-conversions-config"[^>]*>(.*?)</script>',
+        html, re.DOTALL,
+    )
+    assert block, 'the config script element is missing'
+    assert json.loads(block.group(1)) == {'consent_identifier': 'meta_conversions'}
 
 
 @pytest.mark.django_db
@@ -46,6 +70,25 @@ def test_consent_provider_appears_in_the_cookie_banner(configured_event):
     configured_event.settings.set('cookie_consent', True)
     html = Client().get(SHOP_URL).content.decode()
     assert 'Meta Conversions API (Facebook)' in html
+
+
+@pytest.mark.django_db
+def test_banner_checkbox_name_matches_the_key_consent_js_reads(configured_event):
+    """The two halves of the bridge have to agree on one string.
+
+    pretix names the banner checkbox after the provider identifier and keys
+    `window.pretix.cookie_consent` by that name; consent.js looks the answer up
+    under the identifier the config block gives it. If those ever drift apart,
+    consent is granted and read as refused.
+    """
+    configured_event.settings.set('cookie_consent', True)
+    html = Client().get(SHOP_URL).content.decode()
+
+    config = json.loads(re.search(
+        r'<script[^>]*id="pretix-meta-conversions-config"[^>]*>(.*?)</script>',
+        html, re.DOTALL,
+    ).group(1))
+    assert f'name="{config["consent_identifier"]}"' in html
 
 
 @pytest.mark.django_db

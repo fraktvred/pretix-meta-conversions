@@ -1,4 +1,3 @@
-import json
 import logging
 import re
 from datetime import timedelta
@@ -6,7 +5,7 @@ from datetime import timedelta
 from django.dispatch import receiver
 from django.templatetags.static import static
 from django.urls import resolve, reverse
-from django.utils.html import escape
+from django.utils.html import format_html, json_script
 from django.utils.safestring import mark_safe
 from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
@@ -108,11 +107,15 @@ def inject_head(sender, request=None, **kwargs):
         return ''
     config = {'consent_identifier': CONSENT_IDENTIFIER}
     consent_js = static('pretix_meta_conversions/consent.js')
+    # json_script, not escape(json.dumps(...)): `<script>` is a raw-text
+    # element, so the browser never decodes character references inside it. An
+    # HTML-escaped payload reaches JSON.parse as a literal `&quot;` and throws,
+    # which stops consent.js at its first line. json_script escapes the three
+    # characters that could end the element as \u00XX sequences, which are
+    # valid JSON and parse back to themselves.
     return mark_safe(
-        '<script type="application/json" id="pretix-meta-conversions-config">'
-        f'{escape(json.dumps(config))}'
-        '</script>'
-        f'<script defer src="{escape(consent_js)}"></script>'
+        json_script(config, 'pretix-meta-conversions-config')
+        + format_html('<script defer src="{}"></script>', consent_js)
     )
 
 
@@ -270,7 +273,8 @@ def _trigger(order, expected):
         )
         return
     logger.debug(
-        'meta-conversions: order %s %s, queueing a %s event', order.code, expected, PURCHASE,
+        'meta-conversions: order %s %s, queueing a %s event',
+        order.code, expected, PURCHASE,
     )
     send_conversion_event.apply_async(args=[order.event.pk, order.code, PURCHASE])
 
